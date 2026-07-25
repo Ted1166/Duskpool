@@ -13,19 +13,28 @@ import { network } from "hardhat";
 // pairKey helper, and the two require()s in closeBatch/revealResidual that
 // fire before either function ever touches a Nox call.
 //
-// Uses `network.getOrCreate()` to obtain `ethers` -- `network.connect()`
-// (used in an earlier draft of this file) is deprecated as of the Hardhat
-// version this project is pinned to; getOrCreate()/create() replace it.
-describe("DuskpoolIntent", async function () {
-  const { ethers } = await network.getOrCreate();
+// FIX (previously broken): `network.getOrCreate()` was awaited *inside* an
+// async describe() callback. Mocha never awaits describe() -- it runs the
+// callback and immediately moves on to build its test tree synchronously.
+// Every it() that came after that await was registering into a suite Mocha
+// had already finished collecting, which is why the first real run reported
+// "0 passing" with no errors at all rather than a visible failure. Fix:
+// connect at the top of the module (a real top-level await, valid here since
+// this project's ESM setup supports it), and keep describe()'s own callback
+// plain and synchronous.
+const { ethers } = await network.getOrCreate();
 
+describe("DuskpoolIntent", function () {
   async function deployFixture() {
-    const [keeper, other] = await ethers.getSigners();
+    const [keeper, other, tokenAWallet, tokenBWallet] = await ethers.getSigners();
     const intent = await ethers.deployContract("DuskpoolIntent", [keeper.address]);
-    // Two arbitrary, distinct addresses to stand in for tokenA/tokenB --
-    // pairKey() and the guard-only tests below never touch real ERC-20s.
-    const tokenA = "0x0000000000000000000000000000000000A11cE";
-    const tokenB = "0x0000000000000000000000000000000000B0B00";
+    // Two arbitrary, distinct, guaranteed-VALID addresses to stand in for
+    // tokenA/tokenB -- pairKey() and the guard-only tests below never touch
+    // real ERC-20s, they just need two real 20-byte addresses. Reusing extra
+    // Hardhat signer addresses avoids hand-typed hex, which is exactly how
+    // the previous version ended up one character too long.
+    const tokenA = tokenAWallet.address;
+    const tokenB = tokenBWallet.address;
     return { intent, keeper, other, tokenA, tokenB };
   }
 

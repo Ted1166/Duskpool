@@ -8,6 +8,16 @@ import {
     externalEuint256
 } from "@iexec-nox/nox-protocol-contracts/contracts/sdk/Nox.sol";
 
+interface ISettlementRouter {
+    function executeResidual(
+        bytes32 pairKeyId,
+        uint64 batchId,
+        address tokenIn,
+        address tokenOut,
+        uint256 residualAmountIn
+    ) external;
+}
+
 /// @title DuskpoolIntent
 /// @notice Accepts confidential swap intents for a token pair, nets opposing
 /// flows inside the encrypted domain (CoW-style), and reveals ONLY the final
@@ -255,7 +265,21 @@ contract DuskpoolIntent {
         emit ResidualRevealed(key, batchId, residualAmount, residualIsBuy);
 
         if (residualAmount > 0 && settlementRouter != address(0)) {
-            // ISettlementRouter(settlementRouter).executeResidual(key, batchId, residualAmount, residualIsBuy);
+            // residualIsBuy == true means net demand was to BUY token0 with
+            // token1, i.e. the pool must sell token1 to acquire token0 --
+            // trade direction is token1 -> token0. False is the reverse.
+            (address t0, address t1) = tokenA < tokenB
+                ? (tokenA, tokenB)
+                : (tokenB, tokenA);
+            address tradeTokenIn = residualIsBuy ? t1 : t0;
+            address tradeTokenOut = residualIsBuy ? t0 : t1;
+            ISettlementRouter(settlementRouter).executeResidual(
+                key,
+                batchId,
+                tradeTokenIn,
+                tradeTokenOut,
+                residualAmount
+            );
         }
     }
 }
