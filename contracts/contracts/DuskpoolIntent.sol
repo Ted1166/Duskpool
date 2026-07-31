@@ -7,6 +7,8 @@ import {
     ebool,
     externalEuint256
 } from "@iexec-nox/nox-protocol-contracts/contracts/sdk/Nox.sol";
+import {IUniswapV2Router02} from "./interfaces/IUniswapV2Router02.sol";
+import {IERC20} from "./interfaces/IERC20.sol";
 
 interface ISettlementRouter {
     function executeResidual(
@@ -23,6 +25,17 @@ interface ISettlementRouter {
 /// flows inside the encrypted domain (CoW-style), and reveals ONLY the final
 /// batch residual -- never individual amounts, never even the running total --
 /// so it can be executed as a single trade against an unmodified DEX router.
+///
+/// Price conversion (fixes a real bug from an earlier draft): sellFlow
+/// accumulates in token0's raw units, buyFlow in token1's raw units -- these
+/// are NOT directly comparable numbers (different decimals, different
+/// prices). closeBatch() now reads a live price from Uniswap's own
+/// getAmountsOut() -- reserves/prices on an AMM are already public data, so
+/// this leaks nothing new -- and applies it via Nox.mul/div to convert one
+/// encrypted flow into the other's terms BEFORE comparing. What stays
+/// private is unchanged: every individual intent's contribution, and the
+/// matched (netted) portion of the batch, which never gets compared against
+/// anything public at all.
 ///
 /// Reveal flow (real Nox primitives are proof-based, not callback-based):
 ///   1. closeBatch() computes the residual amount handle AND a residual
@@ -71,6 +84,19 @@ contract DuskpoolIntent {
     address public settlementRouter;
     address public keeper;
 
+    /// Live price source for closeBatch()'s unit conversion. Deliberately a
+    /// separate reference from SettlementRouter's own router, even though
+    /// they'll typically be the same address in practice -- closeBatch()
+    /// shouldn't be coupled to settlementRouter being set yet.
+    IUniswapV2Router02 public immutable priceRouter;
+
+    /// Fixed-point precision used for the price ratio in _scale(). Kept
+    /// deliberately modest (1e6, not a full 1e18) to keep intermediate
+    /// Nox.mul() products well clear of uint256 overflow for realistic
+    /// hackathon-scale amounts. VERIFY / harden before any real value relies
+    /// on this -- this has not had a rigorous precision/overflow audit.
+    uint256 public constant PRICE_PRECISION = 1e6;
+
     event IntentSubmitted(
         uint256 indexed intentId,
         address indexed user,
@@ -94,8 +120,9 @@ contract DuskpoolIntent {
         _;
     }
 
-    constructor(address _keeper) {
+    constructor(address _keeper, address _priceRouter) {
         keeper = _keeper;
+        priceRouter = IUniswapV2Router02(_priceRouter);
     }
 
     function setSettlementRouter(address _router) external onlyKeeper {
@@ -133,6 +160,40 @@ contract DuskpoolIntent {
     ) internal pure returns (bool) {
         address t0 = tokenIn < tokenOut ? tokenIn : tokenOut;
         return tokenIn == t0;
+    }
+
+    /// @dev Reads a live price from Uniswap: how much `tokenOut` you get for
+    /// exactly one whole unit of `tokenIn`, scaled to PRICE_PRECISION rather
+    /// than tokenIn's own decimals -- this is public AMM data, reading it
+    /// leaks nothing about any Duskpool user or intent.
+    function _priceRatioScaled(
+        address tokenIn,
+        address tokenOut
+    ) internal view returns (uint256 ratioScaled) {
+        uint256 oneUnit = 10 ** IERC20(tokenIn).decimals();
+        address[] memory path = new address[](2);
+        path[0] = tokenIn;
+        path[1] = tokenOut;
+        uint256[] memory amounts = priceRouter.getAmountsOut(oneUnit, path);
+        uint256 amountOut = amounts[amounts.length - 1];
+        ratioScaled = (amountOut * PRICE_PRECISION) / oneUnit;
+    }
+
+    /// @dev Converts an encrypted amount (in tokenIn's raw units) into
+    /// tokenOut's raw units, using a plaintext price ratio applied
+    /// homomorphically -- the amount itself never leaves the encrypted
+    /// domain. Uses Nox.mul/Nox.div/Nox.toEuint256, all confirmed against
+    /// the real Nox SDK.
+    function _scale(
+        euint256 amount,
+        uint256 ratioScaled
+    ) internal returns (euint256) {
+        euint256 scaled = Nox.div(
+            Nox.mul(amount, Nox.toEuint256(ratioScaled)),
+            Nox.toEuint256(PRICE_PRECISION)
+        );
+        Nox.allowThis(scaled);
+        return scaled;
     }
 
     /// @notice Submit a confidential swap intent.
@@ -205,18 +266,38 @@ contract DuskpoolIntent {
         require(b.intentCount > 0, "Duskpool: empty batch");
         b.closed = true;
 
-        // matched = min(sellFlow, buyFlow); residual = |sellFlow - buyFlow|
-        ebool sellIsLarger = Nox.ge(b.sellFlow, b.buyFlow);
+        (address t0, address t1) = tokenA < tokenB
+            ? (tokenA, tokenB)
+            : (tokenB, tokenA);
+
+        // sellFlow is in t0's raw units, buyFlow in t1's raw units -- convert
+        // each into the OTHER token's terms using a live Uniswap price, so
+        // both the comparison AND the eventual trade amount are computed in
+        // units that actually mean something, not raw numbers assumed equal.
+        euint256 buyFlowInT0Terms = _scale(
+            b.buyFlow,
+            _priceRatioScaled(t1, t0)
+        );
+        euint256 sellFlowInT1Terms = _scale(
+            b.sellFlow,
+            _priceRatioScaled(t0, t1)
+        );
+
+        // matched = min(sellFlow, buyFlowInT0Terms) in t0 terms; residual is
+        // whichever side is larger, expressed in the token actually needed
+        // to execute the trade -- t0 units if selling t0, t1 units if buying
+        // t0. Both branches are computed (Nox.select can't short-circuit on
+        // an encrypted condition) and the unused one is simply discarded.
+        ebool sellIsLarger = Nox.ge(b.sellFlow, buyFlowInT0Terms);
         euint256 residualAmount = Nox.select(
             sellIsLarger,
-            Nox.sub(b.sellFlow, b.buyFlow),
-            Nox.sub(b.buyFlow, b.sellFlow)
+            Nox.sub(b.sellFlow, buyFlowInT0Terms), // t0 units: trade t0 -> t1
+            Nox.sub(b.buyFlow, sellFlowInT1Terms) // t1 units: trade t1 -> t0
         );
-        // residualIsBuy == true means the buy side was >= the sell side, i.e.
-        // the pool itself must BUY the residual on the DEX to net out.
-        // Computed as its own comparison rather than negating sellIsLarger --
-        // the real Nox SDK has no ebool negation/eq primitive to do that with.
-        ebool residualIsBuy = Nox.ge(b.buyFlow, b.sellFlow);
+        // residualIsBuy == true means the buy side was >= the sell side
+        // (same comparison basis as sellIsLarger, computed as its own ge()
+        // call since the real Nox SDK has no ebool negation primitive).
+        ebool residualIsBuy = Nox.ge(buyFlowInT0Terms, b.sellFlow);
 
         b.residualAmountHandle = residualAmount;
         b.residualIsBuyHandle = residualIsBuy;

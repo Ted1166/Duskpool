@@ -9,7 +9,7 @@
 import { network } from "hardhat";
 
 async function main() {
-    const { ethers } = await network.connect();
+    const { ethers } = await network.getOrCreate();
     const [deployer] = await ethers.getSigners();
     console.log("Deploying with:", deployer.address);
 
@@ -17,7 +17,7 @@ async function main() {
     // deployments page (developers.uniswap.org/docs/protocols/v2/deployments).
     const UNISWAP_V2_ROUTER_SEPOLIA = "0xeE567Fe1712Faf6149d80dA1E6934E354124CfE3";
 
-    const intent = await ethers.deployContract("DuskpoolIntent", [deployer.address]); // deployer as keeper for the hackathon demo
+    const intent = await ethers.deployContract("DuskpoolIntent", [deployer.address, UNISWAP_V2_ROUTER_SEPOLIA]); // deployer as keeper for the hackathon demo; same router used for pricing and settlement
     await intent.waitForDeployment();
     console.log("DuskpoolIntent deployed:", await intent.getAddress());
 

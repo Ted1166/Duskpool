@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from "react";
 import { Contract, JsonRpcProvider, formatUnits, type BrowserProvider } from "ethers";
-import { DEMO_TOKENS, DUSKPOOL_INTENT_ABI, DUSKPOOL_INTENT_ADDRESS } from "../config/contracts";
+import { DEMO_TOKENS, DUSKPOOL_INTENT_ABI, DUSKPOOL_INTENT_ADDRESS, canonicalOrder } from "../config/contracts";
 import { NettingVisual } from "./NettingVisual";
 
 interface BatchExplorerProps {
@@ -21,7 +21,12 @@ interface BatchView {
 // before a wallet is connected.
 const READ_ONLY_RPC = "https://ethereum-sepolia-rpc.publicnode.com";
 
+// token0/token1 here means what DuskpoolIntent.pairKey() actually means by
+// it (lower address value = token0) -- NOT just "first entry in DEMO_TOKENS".
+// For the current WETH/USDC pair these come out reversed from array order,
+// since WETH's address is numerically larger than USDC's.
 const [tokenA, tokenB] = DEMO_TOKENS;
+const [token0, token1] = canonicalOrder(tokenA, tokenB);
 
 export function BatchExplorer({ provider, refreshKey }: BatchExplorerProps) {
     const [batch, setBatch] = useState<BatchView | null>(null);
@@ -102,9 +107,17 @@ export function BatchExplorer({ provider, refreshKey }: BatchExplorerProps) {
                 intentCount={batch ? Number(batch.intentCount) : 0}
                 closed={batch?.closed ?? false}
                 residualRevealed={batch?.residualRevealed ?? false}
-                residualAmount={batch ? formatUnits(batch.residualAmount, tokenA.decimals) : undefined}
+                // residualIsBuy == true means the residual is denominated in token1
+                // units (pool needs to spend token1 to acquire token0); false means
+                // token0 units. Using the matching decimals here, not always
+                // tokenA's -- this is the actual bug that produced "buy 0.001 WETH"
+                // when the intent was "sell WETH."
+                residualAmount={
+                    batch ? formatUnits(batch.residualAmount, batch.residualIsBuy ? token1.decimals : token0.decimals) : undefined
+                }
                 residualIsBuy={batch?.residualIsBuy}
-                tokenSymbol={tokenA.symbol}
+                token0Symbol={token0.symbol}
+                token1Symbol={token1.symbol}
             />
 
             {batch && (

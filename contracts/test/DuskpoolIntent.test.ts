@@ -27,12 +27,15 @@ const { ethers } = await network.getOrCreate();
 describe("DuskpoolIntent", function () {
   async function deployFixture() {
     const [keeper, other, tokenAWallet, tokenBWallet] = await ethers.getSigners();
-    const intent = await ethers.deployContract("DuskpoolIntent", [keeper.address]);
+    // priceRouter is passed as the zero address here -- fine, since none of
+    // these tests exercise code paths that actually call it (that would
+    // require a live NoxCompute deployment anyway, per the scope note above).
+    const intent = await ethers.deployContract("DuskpoolIntent", [keeper.address, ethers.ZeroAddress]);
     // Two arbitrary, distinct, guaranteed-VALID addresses to stand in for
     // tokenA/tokenB -- pairKey() and the guard-only tests below never touch
     // real ERC-20s, they just need two real 20-byte addresses. Reusing extra
     // Hardhat signer addresses avoids hand-typed hex, which is exactly how
-    // the previous version ended up one character too long.
+    // this ended up broken the first time (one character too long).
     const tokenA = tokenAWallet.address;
     const tokenB = tokenBWallet.address;
     return { intent, keeper, other, tokenA, tokenB };
